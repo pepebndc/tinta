@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.3 (2026-12-03)
+
+### Fixed
+- The text cursor in the notes is shorter, closer to the height of the text. The lines of the notes are a little closer together.
+
 ## 0.13.2 (2026-12-03)
 
 ### Changed
