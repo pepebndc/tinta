@@ -13,12 +13,15 @@ if ! (cd "$root/engine" && swift build -c release); then
 fi
 
 echo "Building the MCP server and the Chrome native host"
-(cd "$root" && cargo build --release -p tinta-mcp -p tinta-native-host)
+# The helpers go to their own target folder. The app build copies them to target/release/<name>, and it cannot
+# replace a file there on GitHub Actions.
+helpers="$root/target/helpers"
+(cd "$root" && cargo build --release --target-dir "$helpers" -p tinta-mcp -p tinta-native-host)
 
 mkdir -p "$root/app/src-tauri/binaries"
 cp "$root/engine/.build/release/tinta-engine" "$root/app/src-tauri/binaries/tinta-engine-$triple"
-cp "$root/target/release/tinta-mcp" "$root/app/src-tauri/binaries/tinta-mcp-$triple"
-cp "$root/target/release/tinta-native-host" "$root/app/src-tauri/binaries/tinta-native-host-$triple"
+cp "$helpers/release/tinta-mcp" "$root/app/src-tauri/binaries/tinta-mcp-$triple"
+cp "$helpers/release/tinta-native-host" "$root/app/src-tauri/binaries/tinta-native-host-$triple"
 
 if [[ "${1:-}" == "--binaries-only" ]]; then
   exit 0
