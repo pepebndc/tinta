@@ -69,7 +69,15 @@ Tinta is a pilot. Processing, the library, the Granola import, and MCP work in t
 
 ## Install
 
-Tinta has no signed download yet. Build it from source:
+### Download
+
+1. Download the `.dmg` file of the latest version from [Releases](https://github.com/pepebndc/tinta/releases/latest).
+2. Open the disk image, and drag Tinta to the Applications folder.
+3. Open Tinta. macOS blocks apps without Apple notarization. Open System Settings, then Privacy & Security, and click **Open Anyway**.
+
+The download has an ad hoc signature, so macOS asks again for the microphone, the meeting audio, the calendars, and the Keychain after each update. To keep the permissions, build Tinta from source with a "Tinta Local" certificate.
+
+### Build from source
 
 1. Install the Xcode Command Line Tools, Rust 1.89 or later, Node.js 20 or later, and pnpm 10 or later. To update Rust, run `rustup update stable`. To update pnpm, run `npm install -g pnpm@latest`.
 2. Clone this repository.
@@ -79,7 +87,7 @@ Tinta has no signed download yet. Build it from source:
    3. In the **login** keychain, double-click the certificate. Under **Trust**, set **Code Signing** to **Always Trust**.
    4. Run `security find-identity -v -p codesigning`. The output must show "Tinta Local".
 4. Run `./scripts/build.sh`. When macOS asks whether `codesign` can use the key of the certificate, click **Always Allow**.
-5. Move `target/release/bundle/macos/Tinta.app` to your Applications folder.
+5. Move `target/release/bundle/macos/Tinta.app` to your Applications folder. The build also makes a disk image in `target/release/bundle/dmg/`.
 6. Open Tinta. macOS blocks apps without Apple notarization. Open System Settings, then Privacy & Security, and click **Open Anyway**.
 7. If macOS asks whether Tinta can use its key in the Keychain, click **Always Allow**.
 

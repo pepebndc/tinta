@@ -32,3 +32,4 @@ Every change to the app gets a new version and a changelog entry, in the same co
    - Write each item for the user of the app, not for the developer. Say what the user sees or can do.
    - Use the date of the commit.
 4. One commit can contain many changes. Give them one version, and use the highest part that one of the changes needs.
+5. A push to `main` that changes the version starts the Release workflow (`.github/workflows/release.yml`). It builds the app on GitHub Actions, and publishes the GitHub release `v<version>` with the disk image. The release notes come from the section of the version in `CHANGELOG.md`, so the workflow stops when that section is missing. To publish a version again, delete its release and its tag, then run the workflow from the Actions tab.

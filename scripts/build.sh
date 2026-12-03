@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the engine, the helper binaries, and the macOS app bundle.
+# Builds the engine, the helper binaries, the macOS app bundle, and its disk image.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 triple="aarch64-apple-darwin"
@@ -46,3 +46,5 @@ fi
 codesign --force --deep --sign "$identity" "$app"
 codesign --verify --strict --deep "$app"
 echo "Built: $app"
+
+"$root/scripts/dmg.sh"

@@ -1,0 +1,84 @@
+name: Release
+
+# A new version on main gets a GitHub release with the disk image.
+# The version is in app/src-tauri/tauri.conf.json. A version that has a tag "v<version>" already has a release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/src-tauri/tauri.conf.json"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    # The engine imports FoundationModels, which is in the macOS 26 SDK.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(node -p "require('./app/src-tauri/tauri.conf.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "Version $version has a release already."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write the release notes
+        if: steps.version.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          section="$(awk -v v="$VERSION" 'index($0, "## " v " ") == 1 { found = 1; next } found && /^## / { exit } found { print }' CHANGELOG.md | sed '/./,$!d')"
+          if [ -z "$section" ]; then
+            echo "CHANGELOG.md has no section for version $VERSION." >&2
+            exit 1
+          fi
+          {
+            echo "$section"
+            echo
+            echo "### Install"
+            echo "1. Download \`Tinta_${VERSION}_aarch64.dmg\`, open it, and drag Tinta to the Applications folder. Tinta needs a Mac with Apple Silicon and macOS 14.2 or later."
+            echo "2. Open Tinta. macOS blocks apps without Apple notarization. Open System Settings, then Privacy & Security, and click **Open Anyway**."
+            echo
+            echo "This build has an ad hoc signature, so macOS asks again for its permissions after each update. To keep the permissions, build Tinta from source with a \"Tinta Local\" certificate. The README tells you how."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Set up Rust
+        if: steps.version.outputs.new == 'true'
+        run: rustup update stable && rustup default stable
+
+      - uses: actions/setup-node@v4
+        if: steps.version.outputs.new == 'true'
+        with:
+          node-version: 22
+
+      - name: Set up pnpm
+        if: steps.version.outputs.new == 'true'
+        run: corepack enable && corepack prepare pnpm@10 --activate
+
+      - name: Build the app and the disk image
+        if: steps.version.outputs.new == 'true'
+        run: ./scripts/build.sh
+
+      - name: Publish the release
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" "target/release/bundle/dmg/Tinta_${VERSION}_aarch64.dmg" \
+            --target "$GITHUB_SHA" --title "Tinta $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
