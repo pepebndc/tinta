@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.2 (2026-12-03)
+
+### Changed
+- "+ Folder" and "+ Tag" show your existing folders and tags in a list. Type to filter the list, or type a new name to create a folder or add a tag. Use the arrow keys and Return to pick.
+
+### Fixed
+- The text cursor in the notes is no longer too tall on the lines after the first.
+- An empty folder field no longer removes the folder of the meeting. To remove the folder, click the remove button on the folder chip.
+
 ## 0.13.1 (2026-11-20)
 
 ### Fixed

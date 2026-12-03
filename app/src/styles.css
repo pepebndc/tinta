@@ -505,6 +505,10 @@ button.chip-label:hover { background: none; text-decoration: underline; }
 .chip-remove:hover { background: none; color: var(--ink); }
 .chip-add { font-size: 12px; padding: 4px 8px; }
 .chip-input { font-size: 12px; padding: 3px 10px; border-radius: 20px; width: 160px; }
+.chip-picker { position: relative; display: inline-flex; }
+.chip-options { left: 0; top: calc(100% + 4px); display: flex; flex-direction: column; padding: 4px; min-width: 200px; max-height: 240px; overflow-y: auto; }
+.chip-options button { justify-content: flex-start; gap: 7px; font-size: 13px; padding: 6px 10px; color: var(--ink); background: transparent; border: none; border-radius: 6px; text-align: left; white-space: nowrap; }
+.chip-options button.active { background: var(--soft); }
 .badge { font-size: 10px; padding: 2px 8px; border-radius: 10px; background: var(--soft); color: var(--ink); }
 .badge.failed { background: var(--record-soft); color: var(--record); }
 .tag { font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; }
@@ -562,7 +566,8 @@ button.chip-label:hover { background: none; text-decoration: underline; }
   background: transparent;
   padding: 2px;
   outline: none;
-  line-height: 1.9;
+  /* WebKit draws the caret as tall as the line, so a large line height gives a tall caret. */
+  line-height: 1.6;
   font-size: 14px;
   color: var(--text);
 }

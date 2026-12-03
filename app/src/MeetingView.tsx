@@ -943,6 +943,73 @@ const TurnRow = memo(function TurnRow({ turn: t, name, tone, speaker, editable, 
   );
 }, sameTurnRow);
 
+type ChipPickerProps = {
+  kind: "tag" | "folder";
+  /** The existing names to choose from. */
+  options: string[];
+  /** The folder of the meeting, for the placeholder. */
+  current: string | null;
+  onCommit: (value: string) => void;
+  onCancel: () => void;
+};
+
+/** A field for a tag or a folder, with the existing names in a list below it. Typing filters the list, and a new name creates a tag or a folder. */
+function ChipPicker({ kind, options, current, onCommit, onCancel }: ChipPickerProps) {
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const text = query.trim();
+  const shown = options.filter((o) => o.toLowerCase().includes(text.toLowerCase()));
+  const exact = options.some((o) => o.toLowerCase() === text.toLowerCase());
+  const choices = [...shown, ...(text && !exact ? [text] : [])];
+  const selected = Math.min(index, choices.length - 1);
+  const label = (choice: string, i: number) =>
+    i < shown.length ? choice : kind === "folder" ? `Create the folder "${choice}"` : `Add the tag "${choice}"`;
+  return (
+    <span className="chip-picker">
+      <input
+        className="chip-input"
+        autoFocus
+        value={query}
+        placeholder={kind === "folder" ? (current ?? "Folder") : "Tag"}
+        aria-label={kind === "folder" ? "Folder" : "New tag"}
+        aria-autocomplete="list"
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setIndex(0);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            if (choices.length > 0) setIndex((selected + (e.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length);
+          }
+          if (e.key === "Enter") onCommit(choices[selected] ?? query);
+          if (e.key === "Escape") onCancel();
+        }}
+        onBlur={(e) => onCommit(e.target.value)}
+      />
+      {choices.length > 0 && (
+        <span className="popover chip-options" role="listbox">
+          {choices.map((choice, i) => (
+            <button
+              key={`${i}-${choice}`}
+              role="option"
+              aria-selected={i === selected}
+              className={i === selected ? "active" : ""}
+              // The field keeps the focus, so its blur does not commit the typed text first.
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => setIndex(i)}
+              onClick={() => onCommit(choice)}
+            >
+              {kind === "folder" && i < shown.length && <Icon name="folder" size={12} />}
+              {label(choice, i)}
+            </button>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
 type SpeakerPopoverProps = {
   turn: Turn;
   speaker: Speaker | undefined;
@@ -1205,6 +1272,7 @@ function MeetingTags({ detail, folders, tags, onError, onChanged, onTouched }: T
     setAdding(kind);
   }
 
+  // An empty field changes nothing. The remove button of the chip removes the folder.
   function commit(value: string) {
     if (committed.current) return;
     committed.current = true;
@@ -1212,9 +1280,14 @@ function MeetingTags({ detail, folders, tags, onError, onChanged, onTouched }: T
     if (adding === "tag") {
       const next = text.split(",").map((t) => t.trim()).filter((t) => t && !m.tags.includes(t));
       if (next.length > 0) void saveTags([...m.tags, ...next]);
-    } else if (adding === "folder" && text !== (m.folder ?? "")) {
-      void saveFolder(text || null);
+    } else if (adding === "folder" && text && text !== m.folder) {
+      void saveFolder(text);
     }
+    setAdding(null);
+  }
+
+  function cancel() {
+    committed.current = true;
     setAdding(null);
   }
 
@@ -1239,21 +1312,13 @@ function MeetingTags({ detail, folders, tags, onError, onChanged, onTouched }: T
         </span>
       ))}
       {adding ? (
-        <input
-          className="chip-input"
-          autoFocus
-          list={adding === "folder" ? "folder-names" : "tag-names"}
-          defaultValue={adding === "folder" ? (m.folder ?? "") : ""}
-          placeholder={adding === "folder" ? "Folder" : "Tag"}
-          aria-label={adding === "folder" ? "Folder" : "New tag"}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") commit(e.currentTarget.value);
-            if (e.key === "Escape") {
-              committed.current = true;
-              setAdding(null);
-            }
-          }}
-          onBlur={(e) => commit(e.target.value)}
+        <ChipPicker
+          key={adding}
+          kind={adding}
+          options={adding === "folder" ? folders.filter((f) => f !== m.folder) : tags.filter((t) => !m.tags.includes(t))}
+          current={adding === "folder" ? m.folder : null}
+          onCommit={commit}
+          onCancel={cancel}
         />
       ) : (
         <>
@@ -1267,18 +1332,6 @@ function MeetingTags({ detail, folders, tags, onError, onChanged, onTouched }: T
           )}
         </>
       )}
-      <datalist id="folder-names">
-        {folders.map((f) => (
-          <option key={f} value={f} />
-        ))}
-      </datalist>
-      <datalist id="tag-names">
-        {tags
-          .filter((t) => !m.tags.includes(t))
-          .map((t) => (
-            <option key={t} value={t} />
-          ))}
-      </datalist>
     </div>
   );
 }
