@@ -1,7 +1,9 @@
 import AppKit
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
+import ObjCCatch
 
 /// Converts host time to seconds on the meeting clock.
 enum Clock {
@@ -149,6 +151,12 @@ enum CoreAudioQuery {
     static func nominalSampleRate(of device: AudioObjectID) -> Float64 {
         guard device != kAudioObjectUnknown else { return 0 }
         return property(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
+    }
+
+    static func defaultInputDevice() -> AudioObjectID {
+        property(
+            AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice,
+            AudioObjectID(kAudioObjectUnknown))
     }
 
     static func defaultInputName() -> String? {
@@ -408,38 +416,237 @@ final class ProcessTapCapture: @unchecked Sendable {
 
 // MARK: - Microphone
 
-/// Captures the default input device. Voice processing removes echo when the sound plays
-/// through speakers. With headphones, the capture records the microphone directly, because
-/// voice processing there only makes other audio quieter. With voice processing, channel 0
-/// carries the processed voice. The other channels carry raw microphone and reference
-/// signals, so the capture uses channel 0 only.
+/// One running microphone source. `MicCapture` stops it before it releases it.
+private protocol MicSource: AnyObject {
+    func stop()
+}
+
+/// How the capture records the microphone of the user.
+private enum MicPlan: Equatable {
+    /// AVAudioEngine records the default input of macOS. Voice processing can remove echo.
+    case defaultInput
+    /// An input-only audio unit records this device. AVAudioEngine uses one audio unit for its input and its output,
+    /// so it cannot record a device that runs at another sample rate than the output.
+    case device(AudioDeviceID)
+}
+
+/// Records the default input of macOS with AVAudioEngine. With voice processing, channel 0 carries the processed
+/// voice. The other channels carry raw microphone and reference signals, so the source uses channel 0 only.
+private final class EngineInput: MicSource {
+    private let engine = AVAudioEngine()
+    private var observer: NSObjectProtocol?
+
+    init(
+        voiceProcessing: Bool, deliver: @escaping (AVAudioPCMBuffer, UInt64, Bool) -> Void,
+        onConfigurationChange: @escaping () -> Void
+    ) throws {
+        let input = engine.inputNode
+        if voiceProcessing {
+            try input.setVoiceProcessingEnabled(true)
+            input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                enableAdvancedDucking: false, duckingLevel: .min)
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw EngineError("microphone unavailable") }
+        let firstChannel = voiceProcessing && format.channelCount > 1
+        var tapError: NSError?
+        let installed = TintaCatchException({
+            input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
+                deliver(buffer, time.isHostTimeValid ? time.hostTime : Clock.now(), firstChannel)
+            }
+        }, &tapError)
+        guard installed else { throw EngineError("cannot record the microphone: \(tapError?.localizedDescription ?? "")") }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            throw error
+        }
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { _ in onConfigurationChange() }
+    }
+
+    func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+}
+
+/// Records one input device with an AUHAL unit that has only its input enabled. The unit uses the format of the
+/// device, so any sample rate works. The audio thread copies each buffer and passes it to `queue`.
+private final class DeviceInput: MicSource {
+    private var unit: AudioUnit?
+    private let format: AVAudioFormat
+    private let scratch: AVAudioPCMBuffer
+    private let deliver: (AVAudioPCMBuffer, UInt64, Bool) -> Void
+    private let firstChannel: Bool
+    private let queue: DispatchQueue
+
+    init(device: AudioDeviceID, queue: DispatchQueue, deliver: @escaping (AVAudioPCMBuffer, UInt64, Bool) -> Void) throws {
+        self.queue = queue
+        self.deliver = deliver
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
+        guard let component = AudioComponentFindNext(nil, &description) else {
+            throw EngineError("the input audio unit is not available")
+        }
+        var created: AudioUnit?
+        try Self.check(AudioComponentInstanceNew(component, &created), "create the input audio unit")
+        guard let unit = created else { throw EngineError("cannot create the input audio unit") }
+        do {
+            var on: UInt32 = 1
+            var off: UInt32 = 0
+            let flagSize = UInt32(MemoryLayout<UInt32>.size)
+            try Self.check(
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &on, flagSize),
+                "enable the input")
+            try Self.check(
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &off, flagSize),
+                "disable the output")
+            var device = device
+            try Self.check(
+                AudioUnitSetProperty(
+                    unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)),
+                "select the microphone")
+            var hardware = AudioStreamBasicDescription()
+            var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            try Self.check(
+                AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardware, &formatSize),
+                "read the microphone format")
+            guard hardware.mSampleRate > 0, hardware.mChannelsPerFrame > 0,
+                let format = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32, sampleRate: hardware.mSampleRate,
+                    channels: hardware.mChannelsPerFrame, interleaved: false)
+            else { throw EngineError("the microphone has no usable format") }
+            var client = format.streamDescription.pointee
+            try Self.check(
+                AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client, formatSize),
+                "set the recording format")
+            var maxFrames: UInt32 = 4096
+            var maxSize = UInt32(MemoryLayout<UInt32>.size)
+            AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &maxSize)
+            guard let scratch = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: max(maxFrames, 4096)) else {
+                throw EngineError("cannot allocate the microphone buffer")
+            }
+            self.format = format
+            self.scratch = scratch
+            // The resampler mixes one or two channels to mono. With more channels, channel 0 carries the voice.
+            self.firstChannel = format.channelCount > 2
+            self.unit = unit
+        } catch {
+            AudioComponentInstanceDispose(unit)
+            throw error
+        }
+        var callback = AURenderCallbackStruct(
+            inputProc: { refCon, flags, timestamp, _, frames, _ in
+                Unmanaged<DeviceInput>.fromOpaque(refCon).takeUnretainedValue().render(flags, timestamp, frames)
+            },
+            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        do {
+            try Self.check(
+                AudioUnitSetProperty(
+                    unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &callback,
+                    UInt32(MemoryLayout<AURenderCallbackStruct>.size)),
+                "set the input callback")
+            try Self.check(AudioUnitInitialize(unit), "start the input audio unit")
+            try Self.check(AudioOutputUnitStart(unit), "start the microphone")
+        } catch {
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            self.unit = nil
+            throw error
+        }
+    }
+
+    private func render(
+        _ flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>, _ timestamp: UnsafePointer<AudioTimeStamp>,
+        _ frames: UInt32
+    ) -> OSStatus {
+        guard let unit, frames <= scratch.frameCapacity else { return noErr }
+        scratch.frameLength = frames
+        let list = UnsafeMutableAudioBufferListPointer(scratch.mutableAudioBufferList)
+        for index in list.indices {
+            list[index].mDataByteSize = frames * UInt32(MemoryLayout<Float>.size)
+        }
+        let status = AudioUnitRender(unit, flags, timestamp, 1, frames, scratch.mutableAudioBufferList)
+        guard status == noErr, let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames),
+            let source = scratch.floatChannelData, let target = copy.floatChannelData
+        else { return status }
+        copy.frameLength = frames
+        for channel in 0..<Int(format.channelCount) {
+            target[channel].update(from: source[channel], count: Int(frames))
+        }
+        let host = timestamp.pointee.mFlags.contains(.hostTimeValid) ? timestamp.pointee.mHostTime : Clock.now()
+        let deliver = self.deliver
+        let firstChannel = self.firstChannel
+        queue.async { deliver(copy, host, firstChannel) }
+        return noErr
+    }
+
+    deinit { stop() }
+
+    func stop() {
+        guard let unit else { return }
+        AudioOutputUnitStop(unit)
+        AudioUnitUninitialize(unit)
+        AudioComponentInstanceDispose(unit)
+        self.unit = nil
+    }
+
+    private static func check(_ status: OSStatus, _ action: String) throws {
+        guard status == noErr else { throw EngineError("cannot \(action) (error \(status))") }
+    }
+}
+
+/// Captures the microphone of the user. Without a pick, or when the pick is the default input of macOS, AVAudioEngine
+/// records the default input, and voice processing removes echo when the sound plays through speakers. With
+/// headphones, the capture records the microphone directly, because voice processing there only makes other audio
+/// quieter. A picked microphone that is not the default input records through its own audio unit, without echo
+/// removal.
 ///
-/// AVAudioEngine stops when the audio hardware changes its configuration, for example when
-/// Bluetooth headphones switch to their microphone mode as a call app unmutes. The capture
-/// then starts a new engine. It also starts a new engine when no audio arrives for 2 seconds,
-/// and when the sound moves between speakers and headphones.
+/// When the user picks another microphone during a recording, the new source starts before the old source stops.
+/// The old source delivers audio until the first buffer of the new source arrives, so the recording has no gap.
+///
+/// The capture starts a new source when the audio hardware changes its configuration (for example when Bluetooth
+/// headphones switch to their microphone mode as a call app unmutes), when no audio arrives for 2 seconds, when the
+/// sound moves between speakers and headphones, and when the device to record changes (a microphone is connected or
+/// disconnected, or the default input changes). A source that fails gives a warning, and the capture records the
+/// default input. The engine never stops because of the microphone.
 final class MicCapture: @unchecked Sendable {
-    private var engine = AVAudioEngine()
     private let handler: SampleHandler
+    private let resampler = Resampler()
+    private let queue = DispatchQueue(label: "tinta.mic")
+
     /// The UID of the microphone that the user picked, or nil for the default input of macOS. Only `queue` uses it.
     private var deviceUID: String?
-    /// True when the current engine records the picked microphone. Only `queue` uses it.
-    private var usingPicked = false
-    /// True after the warning that the picked microphone is not connected. Only `queue` uses it.
+    /// The picked UID after its device failed to record. The capture records the default input instead, until the
+    /// user picks again or the device is disconnected. Only `queue` uses it.
+    private var refusedUID: String?
     private var warnedMissing = false
-    private let resampler = Resampler()
-    /// The output route of the current engine. Only `queue` uses it.
-    private var route = OutputRoute.speakers
-    /// True after the warning that echo removal is not available. Only `queue` uses it.
     private var warnedNoEchoRemoval = false
 
-    private let queue = DispatchQueue(label: "tinta.mic")
+    /// The source that delivers audio, and its plan and output route. Only `queue` uses them.
+    private var current: MicSource?
+    private var currentPlan: MicPlan?
+    private var route = OutputRoute.speakers
+    /// A source that started for a new pick and has not delivered audio yet. Only `queue` uses it.
+    private var pending: (source: MicSource, plan: MicPlan, generation: Int, started: Date)?
+
+    /// The generation of the source whose audio goes to the handler. `lock` protects it and `lastBuffer`.
     private let lock = NSLock()
+    private var activeGeneration = 0
+    private var nextGeneration = 0
     private var lastBuffer = Date()
+
     private var lastRestart = Date.distantPast
     private var running = false
     private var watchdog: DispatchSourceTimer?
-    private var observer: NSObjectProtocol?
     private static let silenceLimit = 2.0
 
     init(deviceUID: String?, handler: @escaping SampleHandler) {
@@ -447,28 +654,9 @@ final class MicCapture: @unchecked Sendable {
         self.handler = handler
     }
 
-    /// Records another microphone from now on. Nil is the default input of macOS.
-    func setDevice(_ uid: String?) {
-        queue.async { [self] in
-            guard uid != deviceUID else { return }
-            deviceUID = uid
-            warnedMissing = false
-            guard running else { return }
-            lastRestart = Date()
-            Output.shared.log("microphone capture restarts: the user picked another microphone")
-            resetEngine()
-            do {
-                try startCapture()
-            } catch {
-                Output.shared.log("microphone restart failed: \(error)")
-                Output.shared.event("warning", ["message": "Tinta cannot record this microphone: \(error)"])
-            }
-        }
-    }
-
     func start() throws {
         try queue.sync {
-            try startCapture()
+            try replaceSource()
             running = true
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -478,52 +666,218 @@ final class MicCapture: @unchecked Sendable {
         watchdog = timer
     }
 
-    private func startCapture() throws {
-        lock.lock()
-        lastBuffer = Date()
-        lock.unlock()
-        route = OutputRoute.current()
-        if route == .speakers {
-            do {
-                try startEngine(voiceProcessing: true)
+    func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        queue.sync {
+            running = false
+            dropPending()
+            current?.stop()
+            current = nil
+            currentPlan = nil
+        }
+    }
+
+    /// Records another microphone from now on. Nil is the default input of macOS.
+    func setDevice(_ uid: String?) {
+        queue.async { [self] in
+            guard uid != deviceUID else { return }
+            deviceUID = uid
+            refusedUID = nil
+            warnedMissing = false
+            guard running else { return }
+            let plan = resolvePlan()
+            guard plan != currentPlan else {
+                // The user picked the recording microphone again before the new one gave audio.
+                dropPending()
                 return
+            }
+            Output.shared.log("microphone capture switches: the user picked another microphone")
+            switchSource(to: plan)
+        }
+    }
+
+    // MARK: Sources
+
+    /// The plan for the current pick. Runs on `queue`.
+    private func resolvePlan() -> MicPlan {
+        guard let deviceUID, deviceUID != refusedUID else { return .defaultInput }
+        guard let device = CoreAudioQuery.inputDevice(uid: deviceUID) else {
+            if !warnedMissing {
+                warnedMissing = true
+                Output.shared.event(
+                    "warning",
+                    ["message": "The microphone you picked is not connected. Tinta records the default microphone until you connect it."])
+            }
+            return .defaultInput
+        }
+        warnedMissing = false
+        return device == CoreAudioQuery.defaultInputDevice() ? .defaultInput : .device(device)
+    }
+
+    /// Starts a source for the plan. A picked device that fails is refused, and the default input records instead.
+    /// Runs on `queue`.
+    private func makeSource(_ plan: MicPlan, generation: Int) throws -> (MicSource, MicPlan) {
+        let deliver: (AVAudioPCMBuffer, UInt64, Bool) -> Void = { [weak self] buffer, host, firstChannel in
+            self?.deliver(buffer, host, firstChannel, generation: generation)
+        }
+        switch plan {
+        case .device(let device):
+            do {
+                let source = try DeviceInput(device: device, queue: queue, deliver: deliver)
+                if route == .speakers { warnNoEchoRemoval() }
+                return (source, plan)
             } catch {
-                Output.shared.log("voice processing failed, recording without echo removal: \(error)")
-                resetEngine()
-                if !warnedNoEchoRemoval {
-                    warnedNoEchoRemoval = true
-                    Output.shared.event(
-                        "warning",
-                        ["message": "Echo removal is not available with this audio device. Use headphones to avoid echo."])
+                Output.shared.log("the picked microphone failed, recording the default microphone: \(error)")
+                refusedUID = deviceUID
+                Output.shared.event(
+                    "warning", ["message": "Tinta cannot record the microphone you picked. Tinta records the default microphone."])
+                return try makeSource(.defaultInput, generation: generation)
+            }
+        case .defaultInput:
+            let onChange: () -> Void = { [weak self] in
+                self?.queue.async { self?.restart("the audio configuration changed") }
+            }
+            if route == .speakers {
+                do {
+                    return (try EngineInput(voiceProcessing: true, deliver: deliver, onConfigurationChange: onChange), plan)
+                } catch {
+                    Output.shared.log("voice processing failed, recording without echo removal: \(error)")
                 }
             }
+            let source = try EngineInput(voiceProcessing: false, deliver: deliver, onConfigurationChange: onChange)
+            if route == .speakers { warnNoEchoRemoval() }
+            return (source, plan)
         }
-        try startEngine(voiceProcessing: false)
     }
 
-    /// Stops the current engine and replaces it with a new one. Runs on `queue`.
-    private func resetEngine() {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        engine = AVAudioEngine()
+    /// Stops the current source, then starts a source for the current pick. Runs on `queue`.
+    private func replaceSource() throws {
+        dropPending()
+        current?.stop()
+        current = nil
+        currentPlan = nil
+        route = OutputRoute.current()
+        let generation = takeGeneration()
+        let (source, plan) = try makeSource(resolvePlan(), generation: generation)
+        current = source
+        currentPlan = plan
+        lock.lock()
+        activeGeneration = generation
+        lastBuffer = Date()
+        lock.unlock()
     }
 
-    /// Starts a new engine after a configuration change, a silent input, or a route change. Runs on `queue`.
+    /// Starts a source for the plan while the current source still records. The current source stops when the
+    /// new source delivers its first buffer. Runs on `queue`.
+    private func switchSource(to plan: MicPlan) {
+        dropPending()
+        lastRestart = Date()
+        let generation = takeGeneration()
+        do {
+            let (source, resolved) = try makeSource(plan, generation: generation)
+            if resolved == currentPlan, case .defaultInput = resolved {
+                // The pick fell back to the default input, which already records.
+                source.stop()
+                return
+            }
+            pending = (source, resolved, generation, Date())
+        } catch {
+            Output.shared.log("microphone switch failed: \(error)")
+            restart("the switch failed")
+        }
+    }
+
+    /// Promotes the pending source after its first buffer. Runs on `queue`.
+    private func promote(_ generation: Int) {
+        guard let pending, pending.generation == generation else { return }
+        self.pending = nil
+        current?.stop()
+        current = pending.source
+        currentPlan = pending.plan
+        Output.shared.log("microphone capture switched")
+    }
+
+    private func dropPending() {
+        pending?.source.stop()
+        pending = nil
+    }
+
+    private func takeGeneration() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        nextGeneration += 1
+        return nextGeneration
+    }
+
+    /// Passes the audio of the active source to the handler. The first buffer of the pending source makes it the
+    /// active source, so the audio of the old source stops at that point.
+    private func deliver(_ buffer: AVAudioPCMBuffer, _ host: UInt64, _ firstChannel: Bool, generation: Int) {
+        lock.lock()
+        if generation > activeGeneration {
+            activeGeneration = generation
+            queue.async { [weak self] in self?.promote(generation) }
+        }
+        let active = generation == activeGeneration
+        if active { lastBuffer = Date() }
+        lock.unlock()
+        guard active else { return }
+        var source = buffer
+        if firstChannel, let data = buffer.floatChannelData,
+            let mono = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate, channels: 1, interleaved: false),
+            let copy = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
+            let target = copy.floatChannelData
+        {
+            copy.frameLength = buffer.frameLength
+            target[0].update(from: data[0], count: Int(buffer.frameLength))
+            source = copy
+        }
+        // The engine tap and the device queue can both call this during a switch. The lock keeps the resampler
+        // and the order of the audio safe.
+        lock.lock()
+        let samples = resampler.convert(source)
+        lock.unlock()
+        if !samples.isEmpty { handler(samples, host) }
+    }
+
+    private func warnNoEchoRemoval() {
+        guard !warnedNoEchoRemoval else { return }
+        warnedNoEchoRemoval = true
+        Output.shared.event(
+            "warning", ["message": "Echo removal is not available with this microphone. Use headphones to avoid echo."])
+    }
+
+    // MARK: Watchdog
+
+    /// Stops the sources and starts a new one. Runs on `queue`.
     private func restart(_ reason: String) {
         guard running, Date().timeIntervalSince(lastRestart) >= Self.silenceLimit else { return }
         lastRestart = Date()
         Output.shared.log("microphone capture restarts: \(reason)")
-        resetEngine()
         do {
-            try startCapture()
+            try replaceSource()
         } catch {
             Output.shared.log("microphone restart failed: \(error)")
         }
     }
 
     private func checkFlow() {
+        guard running else { return }
+        if let pending, Date().timeIntervalSince(pending.started) >= Self.silenceLimit {
+            Output.shared.log("the new microphone gave no audio, keeping the current microphone")
+            dropPending()
+            if case .device = pending.plan {
+                refusedUID = deviceUID
+                Output.shared.event(
+                    "warning", ["message": "Tinta cannot record the microphone you picked. Tinta records the default microphone."])
+                if case .device = currentPlan { restart("the picked microphone gives no audio") }
+            }
+            return
+        }
+        if let refusedUID, CoreAudioQuery.inputDevice(uid: refusedUID) == nil {
+            self.refusedUID = nil
+        }
         lock.lock()
         let silent = Date().timeIntervalSince(lastBuffer)
         lock.unlock()
@@ -531,86 +885,11 @@ final class MicCapture: @unchecked Sendable {
             restart("no audio for \(Int(silent)) seconds")
         } else if OutputRoute.current() != route {
             restart("the sound moved to \(OutputRoute.current().rawValue)")
-        } else if let deviceUID, !usingPicked, CoreAudioQuery.inputDevice(uid: deviceUID) != nil {
-            restart("the picked microphone is connected again")
-        }
-    }
-
-    private func startEngine(voiceProcessing: Bool) throws {
-        let input = engine.inputNode
-        if voiceProcessing {
-            try input.setVoiceProcessingEnabled(true)
-            input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                enableAdvancedDucking: false, duckingLevel: .min)
-        }
-        try selectDevice(input)
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0 else { throw EngineError("microphone unavailable") }
-        let handler = self.handler
-        let resampler = self.resampler
-        let firstChannel = voiceProcessing && format.channelCount > 1
-        let mono = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false)!
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, time in
-            if let self {
-                self.lock.lock()
-                self.lastBuffer = Date()
-                self.lock.unlock()
-            }
-            var source = buffer
-            if firstChannel, let data = buffer.floatChannelData,
-                let copy = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
-                let target = copy.floatChannelData
-            {
-                copy.frameLength = buffer.frameLength
-                target[0].update(from: data[0], count: Int(buffer.frameLength))
-                source = copy
-            }
-            let samples = resampler.convert(source)
-            let host = time.isHostTimeValid ? time.hostTime : Clock.now()
-            if !samples.isEmpty { handler(samples, host) }
-        }
-        engine.prepare()
-        try engine.start()
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self] _ in
-            self?.queue.async { self?.restart("the audio configuration changed") }
-        }
-    }
-
-    /// Points the input of the engine at the picked microphone. Without a pick, or when the picked microphone is not
-    /// connected, the engine records the default input of macOS. With voice processing, macOS can refuse another
-    /// device. Then this throws, and `startCapture` records without voice processing. Runs on `queue`.
-    private func selectDevice(_ input: AVAudioInputNode) throws {
-        usingPicked = false
-        guard let deviceUID else { return }
-        guard var device = CoreAudioQuery.inputDevice(uid: deviceUID) else {
-            if !warnedMissing {
-                warnedMissing = true
-                Output.shared.event(
-                    "warning",
-                    ["message": "The microphone you picked is not connected. Tinta records the default microphone until you connect it."])
-            }
-            return
-        }
-        guard let unit = input.audioUnit else { throw EngineError("the microphone input has no audio unit") }
-        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, size)
-        guard status == noErr else { throw EngineError("cannot select the microphone (error \(status))") }
-        var current = AudioDeviceID(0)
-        var currentSize = size
-        AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &currentSize)
-        guard current == device else { throw EngineError("macOS did not select the microphone") }
-        usingPicked = true
-    }
-
-    func stop() {
-        watchdog?.cancel()
-        watchdog = nil
-        queue.sync {
-            running = false
-            resetEngine()
+        } else if pending == nil, Date().timeIntervalSince(lastRestart) >= Self.silenceLimit {
+            let plan = resolvePlan()
+            guard plan != currentPlan else { return }
+            Output.shared.log("microphone capture switches: the microphone to record changed")
+            switchSource(to: plan)
         }
     }
 }

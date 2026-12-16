@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.1 (2026-12-16)
+
+### Fixed
+- The engine no longer stops when you pick a microphone that is not the default microphone of macOS, for example the MacBook microphone or a webcam while a Bluetooth headset is connected.
+- A microphone change during a recording has no gap in the audio. Tinta records the old microphone until the new one gives sound.
+- When Tinta cannot record the microphone you picked, the recording continues with the default microphone, and Tinta tells you.
+
 ## 0.14.0 (2026-12-16)
 
 ### Added
