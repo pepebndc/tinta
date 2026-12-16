@@ -11,6 +11,7 @@ import {
   dateTime,
   EngineEvent,
   ExtensionState,
+  InputDevice,
   LANGUAGES,
   languageName,
   MeetingDetail,
@@ -19,7 +20,7 @@ import {
   RETENTION_DAYS,
   Source,
   Speaker,
-  Turn,
+  Turn, recordingSeconds,
 } from "./api";
 import { CloseButton, Icon, meetingTones, Name, nameTone } from "./Brand";
 import { ConfirmButton, Menu, useDismiss } from "./Menu";
@@ -271,7 +272,7 @@ export function MeetingView({ id, boot, active, extension, calls, folders, tags,
   function insertTimestamp() {
     const el = notesRef.current;
     if (!el || !active) return;
-    const stamp = `[${clock((Date.now() - active.start_wall_ms) / 1000)}] `;
+    const stamp = `[${clock(recordingSeconds(active, Date.now()))}] `;
     const from = el.selectionStart;
     const next = notes.slice(0, from) + stamp + notes.slice(el.selectionEnd);
     changeNotes(next);
@@ -286,6 +287,20 @@ export function MeetingView({ id, boot, active, extension, calls, folders, tags,
     startRequested.current = true;
     try {
       onActive(await api.startRecording(id, source));
+      await load();
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // Records more of a meeting that ended. The final pass after the stop makes the transcript again from all the audio.
+  async function resume() {
+    setBusy("starting");
+    startRequested.current = true;
+    try {
+      onActive(await api.resumeRecording(id, source));
       await load();
     } catch (e) {
       onError(String(e));
@@ -416,6 +431,10 @@ export function MeetingView({ id, boot, active, extension, calls, folders, tags,
                 ))}
               </select>
             </label>
+            <label>
+              Microphone
+              <MicSelect initial={boot?.mic_device ?? ""} onError={onError} disabled={!!busy || importing} />
+            </label>
             <button className="primary big" disabled={!boot?.models_installed || !!active || !!busy || importing} onClick={start}>
               {busy === "starting" ? "Starting…" : "Start recording"}
             </button>
@@ -452,7 +471,16 @@ export function MeetingView({ id, boot, active, extension, calls, folders, tags,
       )}
 
       {recordingHere && active && (
-        <RecordingPanel active={active} callApp={callApp} stopping={busy === "stopping"} onPause={pause} onMute={mute} onStop={stop} />
+        <RecordingPanel
+          active={active}
+          callApp={callApp}
+          micDevice={boot?.mic_device ?? ""}
+          stopping={busy === "stopping"}
+          onPause={pause}
+          onMute={mute}
+          onStop={stop}
+          onError={onError}
+        />
       )}
 
       {saving && <section className="panel quiet-panel">Saving the recording…</section>}
@@ -539,7 +567,14 @@ export function MeetingView({ id, boot, active, extension, calls, folders, tags,
             <Speakers detail={detail} onError={onError} onChanged={load} />
           </section>
           <section className="column">
-            <AudioAndLanguage key={m.language ?? ""} detail={detail} onError={onError} onChanged={load} />
+            <AudioAndLanguage
+              key={m.language ?? ""}
+              detail={detail}
+              recordingElsewhere={!!active || !!busy}
+              onResume={resume}
+              onError={onError}
+              onChanged={load}
+            />
           </section>
         </div>
       )}
@@ -567,7 +602,18 @@ function MeetingSkeleton() {
 }
 
 /** The recording controls. The clock and the level meters update here, so the transcript does not render again. */
-function RecordingPanel({ active, callApp, stopping, onPause, onMute, onStop }: { active: Active; callApp: string; stopping: boolean; onPause: (paused: boolean) => void; onMute: (muted: boolean) => void; onStop: () => void }) {
+type RecordingPanelProps = {
+  active: Active;
+  callApp: string;
+  micDevice: string;
+  stopping: boolean;
+  onPause: (paused: boolean) => void;
+  onMute: (muted: boolean) => void;
+  onStop: () => void;
+  onError: (e: string) => void;
+};
+
+function RecordingPanel({ active, callApp, micDevice, stopping, onPause, onMute, onStop, onError }: RecordingPanelProps) {
   const [now, setNow] = useState(Date.now());
   const [levels, setLevels] = useState({ mic: 0, remote: 0, capturing: false });
   const muted = active.mic_muted;
@@ -587,7 +633,7 @@ function RecordingPanel({ active, callApp, stopping, onPause, onMute, onStop }: 
     <section className="panel record-panel recording">
       <div className="row">
         <span className={`rec-dot big ${active.paused ? "paused" : ""}`} /> <strong role="status">{active.paused ? "Paused" : "Recording"}</strong>
-        <span className="timer">{clock((now - active.start_wall_ms) / 1000)}</span>
+        <span className="timer">{clock(recordingSeconds(active, now))}</span>
         <button
           className={`icon-button mic-toggle ${muted ? "muted" : ""}`}
           onClick={() => onMute(!muted)}
@@ -598,6 +644,7 @@ function RecordingPanel({ active, callApp, stopping, onPause, onMute, onStop }: 
         >
           <Icon name={muted ? "mic-off" : "mic"} size={15} />
         </button>
+        <MicSelect initial={micDevice} onError={onError} disabled={stopping} compact />
         <Meter label={micLabel} value={muted || active.paused ? 0 : levels.mic} />
         <Meter label={levels.capturing ? "Meeting audio" : "Meeting audio (no sound yet)"} value={active.paused ? 0 : levels.remote} />
         <button onClick={() => onPause(!active.paused)} disabled={stopping}>
@@ -694,6 +741,52 @@ function Workspace({ details, children }: { details: boolean; children: [React.R
       </div>
       {children[1]}
     </div>
+  );
+}
+
+// The microphone that the user picked in this session. The bootstrap value is older after a change.
+let pickedMic: string | null = null;
+
+/** The microphone for your side of the call. A change during a recording takes effect at once. */
+function MicSelect({ initial, onError, disabled, compact }: { initial: string; onError: (e: string) => void; disabled?: boolean; compact?: boolean }) {
+  const [value, setValue] = useState(() => pickedMic ?? initial);
+  const [inputs, setInputs] = useState<InputDevice[]>([]);
+  const [defaultName, setDefaultName] = useState("");
+  // Devices come and go, so the list loads again each time the user opens it.
+  const load = () =>
+    api
+      .listSources()
+      .then((r) => {
+        setInputs(r.inputs);
+        setDefaultName(r.default_input);
+      })
+      .catch(() => undefined);
+  useEffect(() => void load(), []);
+  const change = (uid: string) => {
+    setValue(uid);
+    pickedMic = uid;
+    api.setSetting("mic_device", uid).catch((e) => onError(String(e)));
+  };
+  const missing = value !== "" && inputs.length > 0 && !inputs.some((d) => d.uid === value);
+  return (
+    <select
+      className={compact ? "inline-select mic-select" : undefined}
+      value={value}
+      disabled={disabled}
+      aria-label="Microphone"
+      title="The microphone for your side of the call"
+      onMouseDown={() => void load()}
+      onFocus={() => void load()}
+      onChange={(e) => change(e.target.value)}
+    >
+      <option value="">{defaultName ? `Default (${defaultName})` : "Default microphone"}</option>
+      {inputs.map((d) => (
+        <option key={d.uid} value={d.uid}>
+          {d.name}
+        </option>
+      ))}
+      {missing && <option value={value}>Picked microphone (not connected)</option>}
+    </select>
   );
 }
 
@@ -1165,7 +1258,16 @@ function Speakers({ detail, onError, onChanged }: { detail: MeetingDetail; onErr
   );
 }
 
-function AudioAndLanguage({ detail, onError, onChanged }: { detail: MeetingDetail; onError: (e: string) => void; onChanged: () => void }) {
+type AudioAndLanguageProps = {
+  detail: MeetingDetail;
+  /** True while a recording runs or starts, so this meeting cannot record now. */
+  recordingElsewhere: boolean;
+  onResume: () => void;
+  onError: (e: string) => void;
+  onChanged: () => void;
+};
+
+function AudioAndLanguage({ detail, recordingElsewhere, onResume, onError, onChanged }: AudioAndLanguageProps) {
   const m = detail.meeting;
   const [language, setLanguage] = useState<string>(m.language ?? "");
   const processAgain = () => api.runFinalPass(m.id, language || null).then(onChanged).catch((e) => onError(String(e)));
@@ -1220,6 +1322,32 @@ function AudioAndLanguage({ detail, onError, onChanged }: { detail: MeetingDetai
               onConfirm={() => api.deleteAudio(m.id).then(onChanged).catch((e) => onError(String(e)))}
             />
           </div>
+          <h2>Recording</h2>
+          <p className="small muted">Stopped too early? Resume the recording. Tinta adds the new audio after the end of this one.</p>
+          {detail.has_edits || recordingElsewhere ? (
+            <button
+              disabled
+              title={
+                detail.has_edits
+                  ? "The transcript has edits. A resumed recording makes the transcript again, so it cannot keep them."
+                  : "Another recording is active. Stop it first."
+              }
+            >
+              Resume recording
+            </button>
+          ) : (
+            <ConfirmButton
+              label="Resume recording"
+              question={
+                detail.has_speaker_changes
+                  ? "Resume the recording? After you stop, Tinta makes the transcript again from all the audio, and removes the speaker names and the merges that you set."
+                  : "Resume the recording? After you stop, Tinta makes the transcript again from all the audio."
+              }
+              confirm="Resume recording"
+              onConfirm={onResume}
+              danger={false}
+            />
+          )}
         </>
       )}
       <h2>Language</h2>

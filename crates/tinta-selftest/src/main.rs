@@ -106,6 +106,7 @@ fn desktop_call(state: &std::sync::Arc<tinta_app::AppState>, failures: &mut Vec<
     *state.active.lock().unwrap() = Some(tinta_app::Active {
         meeting_id: id.clone(),
         start_wall_ms: t0,
+        offset_seconds: 0.0,
         paused: false,
         source: ZOOM.into(),
         meeting_code: None,

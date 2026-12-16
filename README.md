@@ -112,6 +112,10 @@ When you open Tinta for the first time, a short setup guides you through these s
 
 **Record other apps.** Click **New meeting**, select the app under "Meeting audio", and click **Start recording**. On other apps, you name the speakers after the call. To transcribe an audio file, click **New meeting**, then **Or import an audio file**.
 
+**Pick your microphone.** Select the microphone for your side of the call under "Microphone", before you start or during the recording. A change during a recording takes effect at once. Tinta keeps your choice for the next recordings. When the microphone you picked is not connected, Tinta records the default microphone of macOS until you connect it.
+
+**Resume a recording.** If you stopped too early, open the meeting and click **Resume recording** in the Audio section. Tinta adds the new audio after the end of the earlier audio. After you stop, Tinta makes the transcript again from all the audio, so the speaker names and merges that you set go away. A meeting with edited transcript text, or with deleted audio, cannot resume.
+
 **Headphones or speakers.** Tinta selects the echo handling from your sound output. With speakers, it removes the echo of the call from your microphone. With headphones, it records your microphone directly. Headphones give the best transcript.
 
 **Mute in the call.** When you mute your microphone in Meet, Tinta does not record your microphone. It records it again when you unmute. With names from Zoom and Teams on, the same applies to Zoom and Teams.

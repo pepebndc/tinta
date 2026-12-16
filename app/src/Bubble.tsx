@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { resizeWindow } from "./windowFrame";
-import { Active, api, AppCall, clock, EngineEvent, ExtensionState, MeetingDetail, on, Turn } from "./api";
+import { Active, api, AppCall, clock, EngineEvent, ExtensionState, MeetingDetail, on, Turn, recordingSeconds} from "./api";
 import { Icon } from "./Brand";
 
 const MOCK = import.meta.env.MODE === "mock";
@@ -129,7 +129,7 @@ export function Bubble() {
   if (!active) return null;
   const muted = active.mic_muted;
   const place = audioPlace(active, calls);
-  const elapsed = clock((now - active.start_wall_ms) / 1000);
+  const elapsed = clock(recordingSeconds(active, now));
   const state = active.paused ? "Paused" : "Recording";
   const title = detail?.meeting.title ?? extension?.title ?? "Meeting";
   const muteButton = (

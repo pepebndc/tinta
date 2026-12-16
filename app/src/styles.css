@@ -541,6 +541,7 @@ button.chip-label:hover { background: none; text-decoration: underline; }
 .failure-panel summary { cursor: pointer; }
 .mic-toggle.muted { color: var(--record); border-color: var(--record); background: var(--record-soft); }
 .meter { flex: 1 1 110px; min-width: 90px; max-width: 170px; }
+.mic-select { max-width: 190px; text-overflow: ellipsis; }
 .meter .small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .meter-bar { height: 5px; background: var(--back); border-radius: 3px; overflow: hidden; margin-top: 4px; }
 .meter-bar div { height: 100%; background: var(--accent-strong); transform-origin: left; transform: scaleX(0); transition: transform 0.2s; }

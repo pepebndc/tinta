@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.0 (2026-12-16)
+
+### Added
+- Pick the microphone for your side of the call, before you start or during a recording. A change during a recording takes effect at once, and Tinta keeps your choice for the next recordings. When the microphone you picked is not connected, Tinta records the default microphone and tells you.
+- Resume the recording of a meeting that you stopped too early. Click "Resume recording" in the Audio section of the meeting. The new audio continues after the earlier audio, and the timer continues from the length of the meeting. After you stop, Tinta makes the transcript again from all the audio.
+
 ## 0.13.3 (2026-12-03)
 
 ### Fixed

@@ -1,5 +1,6 @@
 //! Builds speakers and turns from the final pass of the engine.
 
+use crate::clock::MeetingClock;
 use crate::db::{NewSpeaker, NewTurn, Participant};
 use crate::naming::{self, Decision, Segment};
 use serde::Deserialize;
@@ -85,7 +86,7 @@ pub fn build(
     self_name: &str,
     participants: &[Participant],
     events: &[(i64, Vec<String>)],
-    start_wall_ms: Option<i64>,
+    clock: Option<&MeetingClock>,
 ) -> Built {
     let mut speakers = Vec::new();
     let mut turns = Vec::new();
@@ -112,9 +113,9 @@ pub fn build(
             participants.iter().filter(|p| p.is_self).map(|p| p.participant_id.clone()).collect();
         let names: HashMap<&str, &str> =
             participants.iter().map(|p| (p.participant_id.as_str(), p.name.as_str())).collect();
-        let decisions: HashMap<String, Decision> = match start_wall_ms {
-            Some(start) if !events.is_empty() => {
-                naming::match_names(&remote.diarization, &naming::highlights(events, start, &exclude))
+        let decisions: HashMap<String, Decision> = match clock {
+            Some(clock) if !events.is_empty() => {
+                naming::match_names(&remote.diarization, &naming::highlights(events, clock, &exclude))
             }
             _ => HashMap::new(),
         };
@@ -191,7 +192,7 @@ mod tests {
             Participant { participant_id: "a".into(), name: "Alice".into(), is_self: false },
         ];
         let events = vec![(1_001_800, vec!["a".to_string(), "me".to_string()]), (1_006_000, vec![])];
-        let built = build(&result, "Sam", &participants, &events, Some(1_000_000));
+        let built = build(&result, "Sam", &participants, &events, Some(&MeetingClock::single(1_000_000)));
         assert_eq!(built.turns.len(), 3);
         assert_eq!(built.turns[0].text, "Hello team");
         assert_eq!(built.turns[1].text, "Hi there");
@@ -219,7 +220,7 @@ mod tests {
             Participant { participant_id: "Sam".into(), name: "Sam".into(), is_self: true },
             Participant { participant_id: "Alice".into(), name: "Alice".into(), is_self: false },
         ];
-        let built = build(&one_remote_voice(), "Sam", &participants, &[], Some(1_000_000));
+        let built = build(&one_remote_voice(), "Sam", &participants, &[], Some(&MeetingClock::single(1_000_000)));
         assert_eq!(built.speakers[0].name.as_deref(), Some("Alice"));
         assert_eq!(built.speakers[0].name_source.as_deref(), Some("platform"));
         assert_eq!(built.named, 1);
@@ -231,7 +232,7 @@ mod tests {
             Participant { participant_id: "Alice".into(), name: "Alice".into(), is_self: false },
             Participant { participant_id: "Bob".into(), name: "Bob".into(), is_self: false },
         ];
-        let built = build(&one_remote_voice(), "Sam", &participants, &[], Some(1_000_000));
+        let built = build(&one_remote_voice(), "Sam", &participants, &[], Some(&MeetingClock::single(1_000_000)));
         assert_eq!(built.speakers[0].name, None);
     }
 }

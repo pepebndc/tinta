@@ -6,6 +6,7 @@
 //! participant's highlighted time over the whole meeting. It assigns a name only when the
 //! evidence is strong and clear.
 
+use crate::clock::MeetingClock;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -41,13 +42,13 @@ const MIN_MARGIN: f64 = 0.25;
 const MIN_OVERLAP_SECONDS: f64 = 2.0;
 const MIN_SUGGESTION_SHARE: f64 = 0.2;
 
-pub fn highlights(events: &[(i64, Vec<String>)], start_wall_ms: i64, exclude: &HashSet<String>) -> Vec<Highlight> {
+pub fn highlights(events: &[(i64, Vec<String>)], clock: &MeetingClock, exclude: &HashSet<String>) -> Vec<Highlight> {
     let mut result = Vec::new();
     for (index, (t, speaking)) in events.iter().enumerate() {
-        let s = (*t - start_wall_ms) as f64 / 1000.0;
+        let s = clock.seconds(*t);
         let next = events
             .get(index + 1)
-            .map(|(n, _)| (*n - start_wall_ms) as f64 / 1000.0)
+            .map(|(n, _)| clock.seconds(*n))
             .unwrap_or(s + EVENT_HOLD_SECONDS);
         let e = next.min(s + EVENT_HOLD_SECONDS);
         let remote: Vec<&String> = speaking.iter().filter(|p| !exclude.contains(*p)).collect();
@@ -169,7 +170,7 @@ mod tests {
         let segments = vec![seg("S1", 0.0, 10.0), seg("S2", 10.0, 20.0), seg("S1", 20.0, 30.0)];
         // Meet highlights each speaker 0.75 s late.
         let ev = events(&[(0.75, &["alice"]), (10.75, &["bob"]), (20.75, &["alice"]), (30.75, &[])]);
-        let h = highlights(&ev, 1_000_000, &HashSet::new());
+        let h = highlights(&ev, &MeetingClock::single(1_000_000), &HashSet::new());
         let d = match_names(&segments, &h);
         assert_eq!(d["S1"].participant.as_deref(), Some("alice"));
         assert_eq!(d["S2"].participant.as_deref(), Some("bob"));
@@ -180,7 +181,7 @@ mod tests {
         let segments = vec![seg("S1", 0.0, 10.0)];
         let ev = events(&[(0.0, &["me", "alice", "bob"]), (10.0, &[])]);
         let exclude: HashSet<String> = ["me".to_string()].into();
-        let h = highlights(&ev, 1_000_000, &exclude);
+        let h = highlights(&ev, &MeetingClock::single(1_000_000), &exclude);
         let d = match_names(&segments, &h);
         assert_eq!(d["S1"].participant, None);
         assert!(d["S1"].suggestion.is_some());
@@ -196,7 +197,7 @@ mod tests {
     fn short_evidence_is_only_a_suggestion() {
         let segments = vec![seg("S1", 0.0, 1.5)];
         let ev = events(&[(0.0, &["alice"]), (1.5, &[])]);
-        let d = match_names(&segments, &highlights(&ev, 1_000_000, &HashSet::new()));
+        let d = match_names(&segments, &highlights(&ev, &MeetingClock::single(1_000_000), &HashSet::new()));
         assert_eq!(d["S1"].participant, None);
         assert_eq!(d["S1"].suggestion.as_deref(), Some("alice"));
     }
@@ -204,7 +205,7 @@ mod tests {
     #[test]
     fn live_participant_needs_one_clear_highlight() {
         let ev = events(&[(0.0, &["alice"]), (5.0, &["alice", "bob"]), (10.0, &[])]);
-        let h = highlights(&ev, 1_000_000, &HashSet::new());
+        let h = highlights(&ev, &MeetingClock::single(1_000_000), &HashSet::new());
         assert_eq!(live_participant(&h, 1.0, 4.0).as_deref(), Some("alice"));
         assert_eq!(live_participant(&h, 6.0, 9.0), None);
     }

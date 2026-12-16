@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Active, AppCall, Bootstrap, CalendarState, clock, dateTime, ExtensionState, Meeting, NO_SPEECH_ERROR, PLATFORM_NAMES, Preview, relativeDate } from "./api";
+import { Active, AppCall, Bootstrap, CalendarState, clock, dateTime, ExtensionState, Meeting, NO_SPEECH_ERROR, PLATFORM_NAMES, Preview, relativeDate, recordingSeconds} from "./api";
 import { Icon, InkMark, Name } from "./Brand";
 import { pressable } from "./MeetingList";
 import { JOIN_BEFORE_MS, NextMeetings, recorded, startsIn, timeRange } from "./NextMeetings";
@@ -103,7 +103,7 @@ export function Home({
             <h2>{recording.title}</h2>
             <p>Write your notes in the meeting.</p>
           </div>
-          <span className="timer">{clock((now - active.start_wall_ms) / 1000)}</span>
+          <span className="timer">{clock(recordingSeconds(active, now))}</span>
           <button className="primary" onClick={(e) => (e.stopPropagation(), onOpen(recording.id))}>
             Open meeting
           </button>

@@ -75,7 +75,20 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
 }
 
 /** A button for an action that the user cannot undo. The first click asks the question in the row. */
-export function ConfirmButton({ label, question, confirm, onConfirm }: { label: ReactNode; question: string; confirm: string; onConfirm: () => void }) {
+/** A button that asks before it acts. With `danger` (the default), the action deletes or replaces data and cannot be undone. */
+export function ConfirmButton({
+  label,
+  question,
+  confirm,
+  onConfirm,
+  danger = true,
+}: {
+  label: ReactNode;
+  question: string;
+  confirm: string;
+  onConfirm: () => void;
+  danger?: boolean;
+}) {
   const [armed, setArmed] = useState(false);
   const first = useRef<HTMLButtonElement>(null);
   // After Cancel or Escape, the focus goes back to the first button.
@@ -90,19 +103,19 @@ export function ConfirmButton({ label, question, confirm, onConfirm }: { label: 
   };
   if (!armed) {
     return (
-      <button ref={first} className="quiet danger" onClick={() => setArmed(true)}>
+      <button ref={first} className={danger ? "quiet danger" : ""} onClick={() => setArmed(true)}>
         {label}
       </button>
     );
   }
   return (
     <span className="confirm-row" onKeyDown={(e) => e.key === "Escape" && (e.stopPropagation(), disarm())}>
-      <span className="small warn">{question} You cannot undo this.</span>
+      <span className={danger ? "small warn" : "small"}>{danger ? `${question} You cannot undo this.` : question}</span>
       <button className="quiet" autoFocus onClick={disarm}>
         Cancel
       </button>
       <button
-        className="danger"
+        className={danger ? "danger" : "primary"}
         onClick={() => {
           setArmed(false);
           onConfirm();

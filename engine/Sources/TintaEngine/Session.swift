@@ -136,6 +136,9 @@ final class RecordingSession: @unchecked Sendable {
     let directory: URL
     let startHost: UInt64
     let startWallMs: Int64
+    /// The start of this session on the meeting clock, in samples. It is 0 for a new recording, and the end of the
+    /// existing audio for a resumed recording.
+    let offsetSamples: Int64
     private let writers: [Track: ChunkWriter]
     private let segmenters: [Track: LiveSegmenter]
     private var tap: RemoteTap?
@@ -153,11 +156,15 @@ final class RecordingSession: @unchecked Sendable {
     /// Changes of the Meet microphone state, by meeting clock index.
     private var muteChanges: [(index: Int64, muted: Bool)] = []
 
-    init(directory: URL, key: SymmetricKey, source: String, speech: Speech, micMuted: Bool) throws {
+    init(
+        directory: URL, key: SymmetricKey, source: String, speech: Speech, micMuted: Bool, micDevice: String?,
+        offsetSamples: Int64
+    ) throws {
         self.directory = directory
+        self.offsetSamples = offsetSamples
         startHost = Clock.now()
         startWallMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if micMuted { muteChanges = [(0, true)] }
+        if micMuted { muteChanges = [(offsetSamples, true)] }
         var writers: [Track: ChunkWriter] = [:]
         var segmenters: [Track: LiveSegmenter] = [:]
         let failure = WriteFailure()
@@ -174,7 +181,10 @@ final class RecordingSession: @unchecked Sendable {
         self.writers = writers
         self.segmenters = segmenters
         defer { box.session = self }
-        let session: [String: Any] = ["start_wall_ms": startWallMs, "sample_rate": ChunkFormat.sampleRate, "source": source]
+        let session: [String: Any] = [
+            "start_wall_ms": startWallMs, "sample_rate": ChunkFormat.sampleRate, "source": source,
+            "offset_samples": offsetSamples,
+        ]
         let sessionURL = directory.appendingPathComponent("audio/session-\(startWallMs).json")
         try FileManager.default.createDirectory(
             at: sessionURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -183,7 +193,7 @@ final class RecordingSession: @unchecked Sendable {
         tap = RemoteTap(source: source) { [weak self] samples, host in
             self?.receive(.remote, samples, host)
         }
-        mic = MicCapture { [weak self] samples, host in
+        mic = MicCapture(deviceUID: micDevice) { [weak self] samples, host in
             self?.receive(.mic, samples, host)
         }
     }
@@ -207,7 +217,7 @@ final class RecordingSession: @unchecked Sendable {
     /// The meeting clock index of a host time, relative to the session start.
     func index(for host: UInt64) -> Int64 {
         let seconds = Clock.seconds(hostTime: host) - Clock.seconds(hostTime: startHost)
-        return Int64(max(0, seconds) * Double(ChunkFormat.sampleRate))
+        return offsetSamples + Int64(max(0, seconds) * Double(ChunkFormat.sampleRate))
     }
 
     private func receive(_ track: Track, _ samples: [Float], _ host: UInt64) {
@@ -281,8 +291,13 @@ final class RecordingSession: @unchecked Sendable {
     }
 
     /// Records a Meet microphone change at a wall clock time in milliseconds.
+    /// Records another microphone from now on. Nil is the default input of macOS.
+    func setMicDevice(_ uid: String?) {
+        mic?.setDevice(uid)
+    }
+
     func setMicMuted(_ muted: Bool, wallMs: Int64) {
-        let index = max(0, (wallMs - startWallMs) * Int64(ChunkFormat.sampleRate) / 1000)
+        let index = offsetSamples + max(0, (wallMs - startWallMs) * Int64(ChunkFormat.sampleRate) / 1000)
         lock.lock()
         let position = muteChanges.firstIndex { $0.index > index } ?? muteChanges.count
         muteChanges.insert((index, muted), at: position)

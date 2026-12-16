@@ -10,6 +10,7 @@ mod system;
 
 use anyhow::{bail, Context, Result};
 use engine::Engine;
+use tinta_core::clock::{MeetingClock, Session};
 use tinta_core::db::{Db, NewChatMessage, Participant};
 use tinta_core::export::Line;
 use tinta_core::keys::Keys;
@@ -28,6 +29,9 @@ use tauri::{AppHandle, Emitter};
 pub struct Active {
     pub meeting_id: String,
     pub start_wall_ms: i64,
+    /// The start of this recording session on the meeting clock, in seconds. It is 0 for a new recording, and
+    /// the end of the earlier audio when the recording resumes a meeting that ended.
+    pub offset_seconds: f64,
     pub paused: bool,
     /// The meeting audio source: an app bundle ID, or "all".
     pub source: String,
@@ -274,6 +278,16 @@ impl AppState {
     /// knows it, for example from a calendar event. Without it, the recording takes the Meet call that is open in
     /// Chrome now, when the source records Chrome.
     pub fn start_recording(&self, id: &str, source: &str, meet_code: Option<&str>) -> Result<Active> {
+        self.begin_recording(id, source, meet_code, false)
+    }
+
+    /// Records more of a meeting that ended, for example after a stop by mistake. The new audio continues the
+    /// meeting clock after the earlier audio, and the final pass makes the transcript again from all the audio.
+    pub fn resume_recording(&self, id: &str, source: &str) -> Result<Active> {
+        self.begin_recording(id, source, None, true)
+    }
+
+    fn begin_recording(&self, id: &str, source: &str, meet_code: Option<&str>, resume: bool) -> Result<Active> {
         {
             let active = self.active.lock().unwrap();
             let mut starting = self.starting.lock().unwrap();
@@ -287,7 +301,18 @@ impl AppState {
             bail!("wait until Tinta finishes processing this meeting");
         }
         let meeting = self.db.lock().unwrap().meeting(id)?;
-        if meeting.started_at.is_some() {
+        if resume {
+            if meeting.started_at.is_none() || !matches!(meeting.state.as_str(), "ready" | "failed") {
+                bail!("only a meeting that has a recording and has ended can continue");
+            }
+            if meeting.audio_deleted || meeting.audio_trashed_at.is_some() {
+                bail!("the audio of this meeting is deleted, so the recording cannot continue. Create a new meeting.");
+            }
+            // The final pass makes the transcript again from all the audio, and it does not overwrite edited text.
+            if self.db.lock().unwrap().has_edits(id)? {
+                bail!("the transcript has edits, so the recording cannot continue. Create a new meeting.");
+            }
+        } else if meeting.started_at.is_some() {
             bail!("this meeting already has a recording. Create a new meeting.");
         }
         let call = self.calls.lock().unwrap().iter().find(|c| c.app == source).cloned();
@@ -307,13 +332,21 @@ impl AppState {
         params["source"] = json!(source);
         let mic_muted = extension.mic_muted == Some(true) || call.as_ref().map(|c| c.mic_muted == Some(true)).unwrap_or(false);
         params["mic_muted"] = json!(mic_muted);
+        params["mic_device"] = json!(self.setting("mic_device", ""));
+        params["resume"] = json!(resume);
         let started = self.engine.call("start", params, Duration::from_secs(60)).and_then(|result| {
             let start_wall_ms = result["start_wall_ms"].as_i64().unwrap_or_else(now_ms);
-            self.db.lock().unwrap().mark_started(id, start_wall_ms, extension.meeting_code.as_deref())?;
-            Ok(start_wall_ms)
+            let offset_seconds = result["offset_seconds"].as_f64().unwrap_or(0.0);
+            let db = self.db.lock().unwrap();
+            if resume {
+                db.mark_resumed(id, start_wall_ms, offset_seconds)?;
+            } else {
+                db.mark_started(id, start_wall_ms, extension.meeting_code.as_deref())?;
+            }
+            Ok((start_wall_ms, offset_seconds))
         });
-        let start_wall_ms = match started {
-            Ok(start_wall_ms) => start_wall_ms,
+        let (start_wall_ms, offset_seconds) = match started {
+            Ok(started) => started,
             Err(error) => {
                 // After a timeout, the engine can still open the session, for example when a macOS permission
                 // request closes. The stop command cancels a start in progress and stops a session that is open.
@@ -338,6 +371,7 @@ impl AppState {
         let active = Active {
             meeting_id: id.to_string(),
             start_wall_ms,
+            offset_seconds,
             paused: false,
             source: source.to_string(),
             meeting_code: extension.meeting_code.clone(),
@@ -428,7 +462,11 @@ impl AppState {
 
     // MARK: Live pass
 
-    fn live_name(&self, meeting_id: &str, start_wall_ms: i64, track: &str, s: f64, e: f64) -> Option<String> {
+    /// The name for a live turn from `s` to `e` on the meeting clock, from the Meet events of this session.
+    fn live_name(&self, active: &Active, track: &str, s: f64, e: f64) -> Option<String> {
+        let meeting_id = active.meeting_id.as_str();
+        let session = Session { start_wall_ms: active.start_wall_ms, offset_seconds: active.offset_seconds };
+        let clock = MeetingClock::new(vec![session])?;
         if track == "mic" {
             return Some(self.self_name());
         }
@@ -438,10 +476,9 @@ impl AppState {
             participants.iter().filter(|p| p.is_self).map(|p| p.participant_id.clone()).collect();
         // An event holds at most `EVENT_HOLD_SECONDS`, so events farther from the turn do not change the result.
         let margin = (naming::EVENT_HOLD_SECONDS * 1000.0) as i64 + 1000;
-        let from = start_wall_ms + (s * 1000.0) as i64 - margin;
-        let to = start_wall_ms + (e * 1000.0) as i64 + margin;
-        let events = db.speaker_events_between(meeting_id, from, to).ok()?;
-        let highlights = naming::highlights(&events, start_wall_ms, &exclude);
+        let wall = |seconds: f64| active.start_wall_ms + ((seconds - active.offset_seconds) * 1000.0) as i64;
+        let events = db.speaker_events_between(meeting_id, wall(s) - margin, wall(e) + margin).ok()?;
+        let highlights = naming::highlights(&events, &clock, &exclude);
         let participant = naming::live_participant(&highlights, s, e)?;
         participants.into_iter().find(|p| p.participant_id == participant).map(|p| p.name)
     }
@@ -455,7 +492,7 @@ impl AppState {
                 let s = event["s"].as_f64().unwrap_or(0.0);
                 let e = event["e"].as_f64().unwrap_or(s);
                 let text = event["text"].as_str().unwrap_or_default();
-                let name = self.live_name(&active.meeting_id, active.start_wall_ms, track, s, e);
+                let name = self.live_name(&active, track, s, e);
                 let turn = self
                     .db
                     .lock()
@@ -691,9 +728,9 @@ impl AppState {
     }
 
     fn final_pass(self: &Arc<Self>, id: &str, language: Option<String>) -> Result<()> {
-        let (participants, events, start_wall_ms) = {
+        let (participants, events, clock) = {
             let db = self.db.lock().unwrap();
-            (db.participants(id)?, db.speaker_events(id)?, db.start_wall_ms(id)?)
+            (db.participants(id)?, db.speaker_events(id)?, db.meeting_clock(id)?)
         };
         let mut params = self.audio_params(id);
         let remote = participants.iter().filter(|p| !p.is_self).count();
@@ -706,7 +743,7 @@ impl AppState {
         if result.tracks.values().all(|t| t.words.is_empty()) {
             bail!(NO_SPEECH);
         }
-        let built = transcript::build(&result, &self.self_name(), &participants, &events, start_wall_ms);
+        let built = transcript::build(&result, &self.self_name(), &participants, &events, clock.as_ref());
         let detected = result.language.clone();
         self.db.lock().unwrap().replace_with_final(
             id,

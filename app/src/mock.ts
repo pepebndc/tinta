@@ -110,13 +110,13 @@ const boot: Bootstrap = {
   mcp_config: { mcpServers: { tinta: { command: "/Applications/Tinta.app/Contents/MacOS/tinta-mcp" } } },
   data_dir: "~/Library/Application Support/Tinta",
   models_installed: hash() !== "setup" && !hash().startsWith("onboarding"),
-  active: hash() === "recording" || hash().startsWith("bubble") ? { meeting_id: "m1", start_wall_ms: now - 754_000, paused: false, source: "com.google.Chrome", meeting_code: "abc-defg-hij", app_call: null, mic_muted: true, mic_muted_by_user: false } : null,
+  active: hash() === "recording" || hash().startsWith("bubble") ? { meeting_id: "m1", start_wall_ms: now - 754_000, offset_seconds: 0, paused: false, source: "com.google.Chrome", meeting_code: "abc-defg-hij", app_call: null, mic_muted: true, mic_muted_by_user: false } : null,
   extension: {
     connected_at: hash() === "setup" || hash().startsWith("onboarding") ? null : now, last_seen: hash() === "setup" ? null : now,
     meeting_code: hash() === "zoom" ? null : "abc-defg-hij", title: hash() === "zoom" ? null : "Design review", self_name: "Sam Rivera",
     participants: hash() === "zoom" ? [] : detail().participants, speaking: [], mic_muted: hash() === "recording" ? true : false,
   },
-  call_reading: hash() === "zoom", accessibility: hash() === "zoom", meeting_reminders: true, call_browser: "default", calendar,
+  call_reading: hash() === "zoom", accessibility: hash() === "zoom", meeting_reminders: true, call_browser: "default", mic_device: "", calendar,
   calls: hash() === "zoom"
     ? [{
         app: "us.zoom.xos", name: "Zoom", since: now - 30_000, speaking: ["Priya Shah"], mic_muted: false,
@@ -151,6 +151,11 @@ export async function mockInvoke<T>(command: string): Promise<T> {
         { id: "all", name: "All system audio", playing: true },
       ],
       default_input: "MacBook Pro Microphone",
+      inputs: [
+        { uid: "BuiltInMicrophoneDevice", name: "MacBook Pro Microphone" },
+        { uid: "AirPods-Pro", name: "AirPods Pro" },
+        { uid: "Shure-MV7", name: "Shure MV7" },
+      ],
       route: "speakers",
     },
     search: [],

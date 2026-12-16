@@ -1,3 +1,4 @@
+use crate::clock::{MeetingClock, Session};
 use crate::keys::Keys;
 use crate::{now_ms, DAY_MS, DEFAULT_AUDIO_RETENTION_DAYS, MAX_AUDIO_RETENTION_DAYS, TRASH_DAYS};
 
@@ -771,6 +772,34 @@ impl Db {
         })
     }
 
+    /// Records the start of a session that continues a meeting after its end. `offset_seconds` is the end of the
+    /// audio that the meeting has, where the new session starts on the meeting clock. The meeting gets a new end.
+    pub fn mark_resumed(&self, id: &str, start_wall_ms: i64, offset_seconds: f64) -> Result<()> {
+        if self.start_wall_ms(id)?.is_none() {
+            bail!("this meeting has no recording to resume");
+        }
+        self.atomic(|| {
+            self.conn.execute(
+                "INSERT INTO recordings (meeting_id, start_wall_ms, offset_seconds) VALUES (?1, ?2, ?3)",
+                params![id, start_wall_ms, offset_seconds],
+            )?;
+            self.conn.execute(
+                "UPDATE meetings SET state = 'recording', audio_deleted = 0, ended_at = NULL, error = NULL WHERE id = ?1",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The meeting clock of a meeting, from its recording sessions. None when the meeting has no recording.
+    pub fn meeting_clock(&self, id: &str) -> Result<Option<MeetingClock>> {
+        let mut stmt = self.conn.prepare("SELECT start_wall_ms, offset_seconds FROM recordings WHERE meeting_id = ?1")?;
+        let sessions = stmt
+            .query_map([id], |r| Ok(Session { start_wall_ms: r.get(0)?, offset_seconds: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(MeetingClock::new(sessions))
+    }
+
     /// The wall clock time of the start of the meeting clock.
     pub fn start_wall_ms(&self, id: &str) -> Result<Option<i64>> {
         Ok(self.conn.query_row(
@@ -1128,7 +1157,7 @@ impl Db {
 
     /// The chat messages of a meeting, in the order of their time.
     pub fn chat_messages(&self, id: &str) -> Result<Vec<ChatMessage>> {
-        let start_wall_ms = self.start_wall_ms(id)?;
+        let clock = self.meeting_clock(id)?;
         let mut stmt = self.conn.prepare(
             "SELECT message_id, sender, is_self, text, t_ms FROM chat_messages WHERE meeting_id = ?1 ORDER BY t_ms, rowid",
         )?;
@@ -1140,7 +1169,7 @@ impl Db {
                 is_self: r.get::<_, i64>(2)? != 0,
                 text: r.get(3)?,
                 t_ms,
-                start: start_wall_ms.map(|s| ((t_ms - s) as f64 / 1000.0).max(0.0)).unwrap_or(0.0),
+                start: clock.as_ref().map(|c| c.seconds(t_ms).max(0.0)).unwrap_or(0.0),
             })
         })?;
         rows.map(|r| r.map_err(Into::into)).collect()
@@ -1781,6 +1810,24 @@ mod tests {
         assert_eq!(db.remove_folder("customers").unwrap().len(), 2);
         assert!(db.folders().unwrap().is_empty());
         assert_eq!(db.meetings(false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_resumed_meeting_continues_its_clock() {
+        let db = Db::open_in_memory(&Keys::for_tests()).unwrap();
+        let m = db.create_meeting("Sync", None).unwrap();
+        assert!(db.mark_resumed(&m.id, 5_000_000, 600.0).is_err());
+        db.mark_started(&m.id, 1_000_000, None).unwrap();
+        db.set_state(&m.id, "ready", None).unwrap();
+        db.mark_resumed(&m.id, 5_000_000, 600.0).unwrap();
+        let meeting = db.meeting(&m.id).unwrap();
+        assert_eq!((meeting.state.as_str(), meeting.started_at, meeting.ended_at), ("recording", Some(1_000_000), None));
+        let clock = db.meeting_clock(&m.id).unwrap().unwrap();
+        assert_eq!(clock.seconds(1_060_000), 60.0);
+        assert_eq!(clock.seconds(5_030_000), 630.0);
+        let chat = NewChatMessage { message_id: "c".into(), sender: "Ana".into(), is_self: false, text: "Back".into(), t_ms: 5_010_000 };
+        db.add_chat_messages(&m.id, &[chat]).unwrap();
+        assert_eq!(db.chat_messages(&m.id).unwrap()[0].start, 610.0);
     }
 
     #[test]

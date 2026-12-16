@@ -42,6 +42,7 @@ async fn bootstrap() -> CommandResult<Value> {
                 "call_reading": setting("call_reading", "false") == "true",
                 "meeting_reminders": setting("meeting_reminders", "true") == "true",
                 "call_browser": setting("call_browser", system::DEFAULT_BROWSER),
+                "mic_device": setting("mic_device", ""),
             })
         };
         // The app takes the locks one at a time.
@@ -71,7 +72,7 @@ async fn bootstrap() -> CommandResult<Value> {
 async fn set_setting(key: String, value: String) -> CommandResult<()> {
     let allowed = [
         "self_name", "mcp_enabled", "last_source", "theme", "onboarded", "auto_stop", "auto_summary", "call_reading",
-        "meeting_reminders", "call_browser",
+        "meeting_reminders", "call_browser", "mic_device",
     ];
     if !allowed.contains(&key.as_str()) {
         return Err(format!("unknown setting {key}"));
@@ -79,6 +80,11 @@ async fn set_setting(key: String, value: String) -> CommandResult<()> {
     state().db.lock().unwrap().set_setting(&key, &value).map_err(err)?;
     if key == "call_reading" {
         crate::watch_calls(Duration::ZERO);
+    }
+    // A recording changes to the new microphone at once. An empty value is the default input of macOS.
+    if key == "mic_device" && state().active.lock().unwrap().is_some() {
+        blocking(move || state().engine.call("mic_device", json!({"uid": value}), Duration::from_secs(5)).map_err(err))
+            .await?;
     }
     Ok(())
 }
@@ -279,6 +285,11 @@ async fn set_archived(id: String, archived: bool) -> CommandResult<()> {
 #[tauri::command]
 async fn start_recording(id: String, source: String) -> CommandResult<Value> {
     blocking(move || Ok(json!(state().start_recording(&id, &source, None).map_err(err)?))).await
+}
+
+#[tauri::command]
+async fn resume_recording(id: String, source: String) -> CommandResult<Value> {
+    blocking(move || Ok(json!(state().resume_recording(&id, &source).map_err(err)?))).await
 }
 
 #[tauri::command]
@@ -710,6 +721,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         remove_folder,
         set_archived,
         start_recording,
+        resume_recording,
         pause_recording,
         stop_recording,
         run_final_pass,

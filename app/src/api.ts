@@ -108,6 +108,8 @@ export type ExtensionState = {
 export type Active = {
   meeting_id: string;
   start_wall_ms: number;
+  /** The start of this session on the meeting clock, in seconds. It is more than 0 when the recording resumed a meeting. */
+  offset_seconds: number;
   paused: boolean;
   source: string;
   meeting_code: string | null;
@@ -181,6 +183,8 @@ export type Bootstrap = {
   meeting_reminders: boolean;
   /** The bundle ID of the browser for call links, or "default" for the default browser of macOS. */
   call_browser: string;
+  /** The UID of the microphone that the user picked, or "" for the default input of macOS. */
+  mic_device: string;
   accessibility: boolean;
   summaries: { available: boolean; reason?: string };
   filevault: boolean;
@@ -202,6 +206,8 @@ export type Preview = { summary: string | null; people: string[] };
 /** An app on this Mac that opens web links. The ID is the bundle ID. */
 export type Browser = { id: string; name: string };
 export type Source = { id: string; name: string; playing: boolean };
+/** A device that can record, such as the built-in microphone or a headset. */
+export type InputDevice = { uid: string; name: string };
 export type SearchHit = { meeting_id: string; title: string; kind: string; snippet: string };
 export type Revision = {
   id: number;
@@ -240,7 +246,8 @@ export const api = {
   openEvent: (id: string, join: boolean) => invoke<string>("open_event", { id, join }),
   listBrowsers: () => invoke<{ browsers: Browser[]; default: Browser | null }>("list_browsers"),
   saveCallReport: (app: string, path: string) => invoke<void>("save_call_report", { app, path }),
-  listSources: () => invoke<{ sources: Source[]; default_input: string; route: "speakers" | "headphones" }>("list_sources"),
+  listSources: () =>
+    invoke<{ sources: Source[]; default_input: string; inputs: InputDevice[]; route: "speakers" | "headphones" }>("list_sources"),
   /** All meetings that are not in the trash, archived meetings too. */
   listMeetings: () => invoke<{ meetings: Meeting[]; folders: string[]; previews: Record<string, Preview> }>("list_meetings"),
   search: (query: string) => invoke<SearchHit[]>("search", { query }),
@@ -254,6 +261,7 @@ export const api = {
   removeFolder: (folder: string) => invoke<void>("remove_folder", { folder }),
   setArchived: (id: string, archived: boolean) => invoke<void>("set_archived", { id, archived }),
   startRecording: (id: string, source: string) => invoke<Active>("start_recording", { id, source }),
+  resumeRecording: (id: string, source: string) => invoke<Active>("resume_recording", { id, source }),
   pauseRecording: (paused: boolean) => invoke<void>("pause_recording", { paused }),
   /** Mutes or unmutes the microphone of the recording, until the next mute change in the call app. */
   setMicMuted: (muted: boolean) => invoke<void>("set_mic_muted", { muted }),
@@ -333,6 +341,11 @@ export function installRunning(): boolean {
 export function on<T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> {
   if (MOCK) return import("./mock").then(({ mockOn }) => mockOn(event, handler as (payload: unknown) => void));
   return listen<T>(event, (e) => handler(e.payload));
+}
+
+/** The time of the active recording on the meeting clock, in seconds. */
+export function recordingSeconds(active: Active, now: number): number {
+  return active.offset_seconds + (now - active.start_wall_ms) / 1000;
 }
 
 export function clock(seconds: number): string {

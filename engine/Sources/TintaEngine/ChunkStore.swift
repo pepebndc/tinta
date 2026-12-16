@@ -117,6 +117,29 @@ enum ChunkReader {
         let samples: [Int16]
     }
 
+    /// The end of the audio in the folder, as a sample index on the meeting clock. A resumed recording starts here.
+    /// The start index and the length of each chunk come from the file header and the file size, without decryption.
+    static func end(directory: URL) -> Int64 {
+        var end: Int64 = 0
+        for track in Track.allCases {
+            let trackDir = directory.appendingPathComponent("audio/\(track.rawValue)", isDirectory: true)
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: trackDir.path)) ?? []
+            for name in names where name.hasSuffix(".tntc") {
+                let url = trackDir.appendingPathComponent(name)
+                guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? handle.close() }
+                // The sealed box adds a 12-byte nonce and a 16-byte tag to the 16-bit samples.
+                guard let header = try? handle.read(upToCount: 12), header.count == 12, header.prefix(4) == ChunkFormat.magic,
+                    let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int, size > 16 + 28
+                else { continue }
+                let start = header.subdata(in: 4..<12).withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(as: Int64.self)) }
+                guard start >= 0, start < ChunkFormat.maxTrackSamples else { continue }
+                end = max(end, start + Int64((size - 16 - 28) / 2))
+            }
+        }
+        return end
+    }
+
     /// Reads the chunks of a track. A chunk that is damaged, for example after a power loss, does not
     /// stop the read: the result has the other chunks and the number of chunks that the reader skipped.
     /// The read fails only when no chunk of the track is readable.

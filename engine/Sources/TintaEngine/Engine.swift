@@ -17,7 +17,7 @@ struct Engine {
         setvbuf(stdout, nil, _IOLBF, 0)
         ModelPins.setOnline(false)
         let controller = Controller()
-        Output.shared.event("ready", ["version": "0.13.3"])
+        Output.shared.event("ready", ["version": "0.14.0"])
         Controller.calls.start()
         Controller.calendar.start()
         Task.detached { await controller.prewarm() }
@@ -90,6 +90,7 @@ actor Controller {
         case "list_sources":
             return [
                 "sources": Self.sources(), "default_input": CoreAudioQuery.defaultInputName() ?? "",
+                "inputs": CoreAudioQuery.inputDevices().map(\.json),
                 "route": OutputRoute.current().rawValue,
             ]
         case "calls":
@@ -114,6 +115,9 @@ actor Controller {
             return [:]
         case "resume":
             session?.setPaused(false)
+            return [:]
+        case "mic_device":
+            session?.setMicDevice(params.optionalString("uid"))
             return [:]
         case "mic_muted":
             let wallMs = (params["t"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
@@ -196,12 +200,17 @@ actor Controller {
         }
         try await speech.warmUp()
         if startCancelled { throw EngineError("the recording stopped before it started") }
+        // A resumed recording continues after the audio that the meeting has, with a second of silence between.
+        let resume = params["resume"] as? Bool ?? false
+        let existing = resume ? ChunkReader.end(directory: directory) : 0
+        let offset = existing > 0 ? existing + Int64(ChunkFormat.sampleRate) : 0
         let recording = try RecordingSession(
             directory: directory, key: try Self.key(params), source: source, speech: speech,
-            micMuted: params["mic_muted"] as? Bool ?? false)
+            micMuted: params["mic_muted"] as? Bool ?? false, micDevice: params.optionalString("mic_device"),
+            offsetSamples: offset)
         try recording.start()
         session = recording
-        return ["start_wall_ms": recording.startWallMs]
+        return ["start_wall_ms": recording.startWallMs, "offset_seconds": Double(offset) / Double(ChunkFormat.sampleRate)]
     }
 
     private func finalize(_ params: [String: Any]) async throws -> [String: Any] {

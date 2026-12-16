@@ -158,6 +158,39 @@ enum CoreAudioQuery {
         guard device != kAudioObjectUnknown else { return nil }
         return string(device, kAudioObjectPropertyName)
     }
+
+    struct InputDevice {
+        let id: AudioDeviceID
+        let uid: String
+        let name: String
+        var json: [String: Any] { ["uid": uid, "name": name] }
+    }
+
+    /// The devices that can record, such as the built-in microphone, a headset, or an audio interface.
+    /// The aggregate devices that voice processing and other apps make for themselves are not in the list.
+    static func inputDevices() -> [InputDevice] {
+        array(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDevices).compactMap { device in
+            guard hasInput(device), property(device, kAudioDevicePropertyIsHidden, UInt32(0)) == 0,
+                let uid = string(device, kAudioDevicePropertyDeviceUID),
+                let name = string(device, kAudioObjectPropertyName),
+                !name.hasPrefix("VPAUAggregateAudioDevice"), !name.hasPrefix("CADefaultDeviceAggregate")
+            else { return nil }
+            return InputDevice(id: device, uid: uid, name: name)
+        }
+    }
+
+    /// The device with this UID, when it is connected and can record.
+    static func inputDevice(uid: String) -> AudioDeviceID? {
+        inputDevices().first { $0.uid == uid }?.id
+    }
+
+    private static func hasInput(_ device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr && size > 0
+    }
 }
 
 // MARK: - Remote audio through a process tap
@@ -388,6 +421,12 @@ final class ProcessTapCapture: @unchecked Sendable {
 final class MicCapture: @unchecked Sendable {
     private var engine = AVAudioEngine()
     private let handler: SampleHandler
+    /// The UID of the microphone that the user picked, or nil for the default input of macOS. Only `queue` uses it.
+    private var deviceUID: String?
+    /// True when the current engine records the picked microphone. Only `queue` uses it.
+    private var usingPicked = false
+    /// True after the warning that the picked microphone is not connected. Only `queue` uses it.
+    private var warnedMissing = false
     private let resampler = Resampler()
     /// The output route of the current engine. Only `queue` uses it.
     private var route = OutputRoute.speakers
@@ -403,8 +442,28 @@ final class MicCapture: @unchecked Sendable {
     private var observer: NSObjectProtocol?
     private static let silenceLimit = 2.0
 
-    init(handler: @escaping SampleHandler) {
+    init(deviceUID: String?, handler: @escaping SampleHandler) {
+        self.deviceUID = deviceUID
         self.handler = handler
+    }
+
+    /// Records another microphone from now on. Nil is the default input of macOS.
+    func setDevice(_ uid: String?) {
+        queue.async { [self] in
+            guard uid != deviceUID else { return }
+            deviceUID = uid
+            warnedMissing = false
+            guard running else { return }
+            lastRestart = Date()
+            Output.shared.log("microphone capture restarts: the user picked another microphone")
+            resetEngine()
+            do {
+                try startCapture()
+            } catch {
+                Output.shared.log("microphone restart failed: \(error)")
+                Output.shared.event("warning", ["message": "Tinta cannot record this microphone: \(error)"])
+            }
+        }
     }
 
     func start() throws {
@@ -472,6 +531,8 @@ final class MicCapture: @unchecked Sendable {
             restart("no audio for \(Int(silent)) seconds")
         } else if OutputRoute.current() != route {
             restart("the sound moved to \(OutputRoute.current().rawValue)")
+        } else if let deviceUID, !usingPicked, CoreAudioQuery.inputDevice(uid: deviceUID) != nil {
+            restart("the picked microphone is connected again")
         }
     }
 
@@ -482,6 +543,7 @@ final class MicCapture: @unchecked Sendable {
             input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
                 enableAdvancedDucking: false, duckingLevel: .min)
         }
+        try selectDevice(input)
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw EngineError("microphone unavailable") }
         let handler = self.handler
@@ -515,6 +577,32 @@ final class MicCapture: @unchecked Sendable {
         ) { [weak self] _ in
             self?.queue.async { self?.restart("the audio configuration changed") }
         }
+    }
+
+    /// Points the input of the engine at the picked microphone. Without a pick, or when the picked microphone is not
+    /// connected, the engine records the default input of macOS. With voice processing, macOS can refuse another
+    /// device. Then this throws, and `startCapture` records without voice processing. Runs on `queue`.
+    private func selectDevice(_ input: AVAudioInputNode) throws {
+        usingPicked = false
+        guard let deviceUID else { return }
+        guard var device = CoreAudioQuery.inputDevice(uid: deviceUID) else {
+            if !warnedMissing {
+                warnedMissing = true
+                Output.shared.event(
+                    "warning",
+                    ["message": "The microphone you picked is not connected. Tinta records the default microphone until you connect it."])
+            }
+            return
+        }
+        guard let unit = input.audioUnit else { throw EngineError("the microphone input has no audio unit") }
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, size)
+        guard status == noErr else { throw EngineError("cannot select the microphone (error \(status))") }
+        var current = AudioDeviceID(0)
+        var currentSize = size
+        AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &currentSize)
+        guard current == device else { throw EngineError("macOS did not select the microphone") }
+        usingPicked = true
     }
 
     func stop() {
